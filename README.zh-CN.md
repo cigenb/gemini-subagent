@@ -45,6 +45,8 @@ claude mcp add gemini-sub -s user -- python "<安装目录>\server.py"
 
 重启 Claude Code 会话后生效。
 
+不改全局配置先试用：`claude --plugin-dir "<安装目录>"`。这样加载时工具名是 `mcp__plugin_gemini-sub_gemini-sub__gemini_*`。
+
 ## 工具
 
 | 工具 | 用途 |

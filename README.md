@@ -45,6 +45,8 @@ claude mcp add gemini-sub -s user -- python "<install-dir>\server.py"
 
 Restart your Claude Code session.
 
+To try it without touching global config: `claude --plugin-dir "<install-dir>"`. Loaded this way the tools are named `mcp__plugin_gemini-sub_gemini-sub__gemini_*`.
+
 ## Tools
 
 | Tool | Purpose |
