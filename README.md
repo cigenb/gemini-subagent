@@ -2,7 +2,7 @@
 
 English | [简体中文](README.zh-CN.md)
 
-Use Gemini from the Antigravity CLI (`agy`) as a subagent inside Claude Code: tasks are dispatched asynchronously over MCP, hooks deliver finished results back to the session that started them, running tasks can be steered or interrupted, and a read-only code review tool is included.
+Use Gemini from the Antigravity CLI (`agy`) as a subagent in Claude Code or Codex. Both clients can dispatch parallel tasks, request code reviews, steer running tasks and interrupt them.
 
 Pure Python standard library, no third-party dependencies.
 
@@ -11,17 +11,33 @@ Pure Python standard library, no third-party dependencies.
 ```
 Claude Code ──MCP──> server.py ──ACP (JSON-RPC)──> agy acp (long-lived child process)
 Claude Code ──hook──> hook.py
+Codex ──MCP──> server.py --client codex ──ACP──> agy acp
 ```
 
 ## Requirements
 
 - Windows, Python 3 (`python` on PATH)
 - Antigravity CLI 1.5.28 or later, installed and signed in (`agy acp` is required; earlier versions resume previously interrupted sessions in the background when `agy acp` starts): `irm https://antigravity.google/cli/install.ps1 | iex`, then run `agy` once to sign in with a Google account
-- Claude Code 2.1.212 or later
+- Claude Code 2.1.212 or later, or Codex with MCP support
 
 ## Install
 
-Clone anywhere; `<install-dir>` below stands for that path.
+Replace `<install-dir>` with the absolute path to the clone. You can configure either or both clients.
+
+### Codex
+
+Add this section to `~/.codex/config.toml` and start a new chat. Use the full path to `python.exe` if Codex cannot find Python on PATH.
+
+```toml
+[mcp_servers.gemini-sub]
+command = "python"
+args = ['<install-dir>\server.py', '--client', 'codex']
+tool_timeout_sec = 180
+```
+
+Run `codex mcp get gemini-sub` to check the registration. The tool timeout leaves time for `agy` to start and open a session before waiting for a result.
+
+### Claude Code
 
 1. Register the MCP server (user scope):
 
@@ -59,7 +75,8 @@ To try it without touching global config: `claude --plugin-dir "<install-dir>"`.
 | `gemini_interrupt` | Interrupt a task, keeping its output and file changes so far |
 
 - Models: `gemini-4-neon` (Gemini 4 Neon, default) and `gemini-4-carbon` (Gemini 4 Carbon, thinking level up to `high`). The thinking level defaults to `high`, and to `xhigh` for `gemini_review`. When the chosen model lacks the default level, its highest level is used; an explicitly requested level the model lacks is an error that lists the valid values.
-- All tasks share one `agy acp` process that starts and exits with the Claude session, and run in parallel.
+- Each MCP server starts its own `agy acp` process on the first task.
+- Codex collects results explicitly. Call `gemini_wait` with the task ids until the tasks finish. Each wait, including `wait_s`, is capped at 60 seconds. Without ids, Codex waits for running tasks and returns uncollected results in the calling thread. No hook wakes an idle chat.
 - Claude Code moves a `gemini_wait` call to the background after two minutes; Claude can end its turn, and the result wakes the session when the task finishes.
 
 ## Permissions
@@ -74,13 +91,14 @@ Gemini runs with the sandbox off and tool approvals granted automatically: it ed
 |---|---|
 | `GEMINI_SUB_BIN` | `agy`, located automatically |
 | `GEMINI_SUB_MODEL` / `GEMINI_SUB_EFFORT` / `GEMINI_SUB_REVIEW_EFFORT` | `gemini-4-neon` / `high` / `xhigh` |
-| `GEMINI_SUB_STATE_DIR` | `%LOCALAPPDATA%\gemini-sub` (logs and session state; server and hook must use the same value) |
-| `GEMINI_SUB_APP_DATA_DIR` | `gemini-sub` (agy's data directory, relative to `~/.gemini`) |
+| `GEMINI_SUB_STATE_DIR` / `GEMINI_SUB_CODEX_STATE_DIR` | `%LOCALAPPDATA%\gemini-sub` for Claude Code, `%LOCALAPPDATA%\gemini-sub-codex` for Codex |
+| `GEMINI_SUB_APP_DATA_DIR` / `GEMINI_SUB_CODEX_APP_DATA_DIR` | `gemini-sub` for Claude Code, `gemini-sub-codex` for Codex, relative to `~/.gemini` |
 
 ## Data
 
-- Task state: `%LOCALAPPDATA%\gemini-sub\session-<Claude process pid>.json`, deleted when the Claude session ends; the log is `server.log`.
-- Gemini sessions: `~/.gemini/gemini-sub/`, a separate agy data directory that does not show up in `agy`'s own session list. Pass `session_id` to continue a session from another Claude session. This tool does not clean the directory up.
+- Each client writes `server.log` in its state directory. Claude Code and its hooks must use the same directory for `session-<Claude pid>.json`. Codex keeps task results in memory for the lifetime of the MCP server.
+- The two clients store Gemini sessions in separate agy data directories. These sessions stay off the interactive agy session list. The server does not delete saved sessions.
+- Continue an open Gemini session in the original chat. To resume it from another chat in the same client, close the original MCP connection first, then pass `session_id` and the original `cwd`. Two processes writing the same session can overwrite its history, so the server keeps exclusive access even between tasks.
 
 ## Limitations
 
@@ -97,7 +115,10 @@ python tests/smoke.py
 
 `test_hook.py` does not call agy. `smoke.py` calls agy for real, takes several minutes and uses quota; agy runs with `tests/.agy-smoke/` as its Gemini directory, writes the test sessions there, and does not load the plugins, skills or AGENTS.md from `~/.gemini`.
 
-Uninstall: `claude mcp remove gemini-sub -s user`, then remove the three hooks from `~/.claude/settings.json`.
+## Uninstall
+
+- For Codex, run `codex mcp remove gemini-sub`.
+- For Claude Code, run `claude mcp remove gemini-sub -s user` and remove the three hooks from `~/.claude/settings.json`.
 
 ## License
 

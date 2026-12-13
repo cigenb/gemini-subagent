@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """
 协议层冒烟测试：直接用 stdio 和 server.py 对话，覆盖派发 / 续问 / 参数校验 / steer / 中断 / hook / review /
-退出清理 / 跨进程续问。
+退出清理 / 跨进程续问 / Codex 对话隔离。
 
 用法：python tests/smoke.py
 需要本机已安装并登录 agy。状态目录用临时目录；agy 以 tests/.agy-smoke 为 Gemini 目录运行，会话写在那里，
@@ -25,15 +25,20 @@ GEMINI_DIR = os.path.join(ROOT, "tests", ".agy-smoke")
 
 
 class Client:
-    def __init__(self, state_dir: str, extra_env=None):
+    def __init__(self, state_dir: str, extra_env=None, *, codex=False):
         env = dict(os.environ, GEMINI_SUB_STATE_DIR=state_dir, GEMINI_SUB_GEMINI_DIR=GEMINI_DIR,
                    **(extra_env or {}))
-        self.p = subprocess.Popen([sys.executable, SERVER], stdin=subprocess.PIPE, stdout=subprocess.PIPE, env=env)
+        cmd = [sys.executable, SERVER]
+        if codex:
+            env["GEMINI_SUB_CODEX_STATE_DIR"] = os.path.join(state_dir, "codex")
+            cmd.extend(["--client", "codex"])
+        self.p = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, env=env)
         self.resp = {}
         self.n = 0
         self.lock = threading.Lock()
         threading.Thread(target=self._reader, daemon=True).start()
-        self.rpc("initialize", {"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "smoke", "version": "0"}})
+        self.init = self.rpc("initialize", {"protocolVersion": "2025-06-18", "capabilities": {},
+                                            "clientInfo": {"name": "smoke", "version": "0"}})["result"]
 
     def _reader(self):
         for line in self.p.stdout:
@@ -69,8 +74,11 @@ class Client:
     def rpc(self, method, params):
         return self.get(self.send(method, params))
 
-    def call_async(self, name, **args):
-        return self.send("tools/call", {"name": name, "arguments": args})
+    def call_async(self, name, *, thread_id=None, **args):
+        params = {"name": name, "arguments": args}
+        if thread_id:
+            params["_meta"] = {"threadId": thread_id}
+        return self.send("tools/call", params)
 
     def result(self, i):
         r = self.get(i)["result"]
@@ -142,6 +150,56 @@ def check_wait_dedupe(c, state, cwd):
     out, err = c.result(wid)
     check(not err and "already delivered" in out and out.count("--- result ---") == 1 and "Q2" in out,
           "等待返回时 Q1 只给状态行，Q2 给全文", out)
+
+
+def check_codex(state, repo):
+    claude = Client(state)
+    c = Client(state, codex=True)
+    peer = Client(state, codex=True)
+    try:
+        tools = c.rpc("tools/list", {})["result"]["tools"]
+        check("Claude" not in json.dumps([tools, c.init]) and "detach" not in json.dumps(tools),
+              "Codex 的工具说明不依赖 Claude hook")
+        check("Claude Code" in claude.init["instructions"], "默认仍是 Claude 模式")
+        path = os.path.join(state, "codex", f"session-{os.getpid()}-{c.p.pid}.json")
+        check(os.path.isfile(path) and os.path.isfile(os.path.join(state, claude.session_file)),
+              "同一父进程下，Claude 和 Codex 各有独立的状态文件")
+        text, err = c.call("gemini_spawn", thread_id="one", cwd=repo, prompt="Reply with exactly: READY", effort="low")
+        check(not err, "Codex 派发任务", text)
+        task_id = task_of(text)
+        check(c.call("gemini_status", thread_id="two") == ("no tasks", False)
+              and c.call("gemini_wait", thread_id="two", timeout=1) == ("no tasks to wait for", False),
+              "同一连接的其他对话不会列出或等待该任务")
+        for tool, args in (("gemini_status", {"ids": [task_id]}), ("gemini_wait", {"ids": [task_id]}),
+                           ("gemini_steer", {"id": task_id, "prompt": "x"}), ("gemini_interrupt", {"id": task_id})):
+            msg, err = c.call(tool, thread_id="two", **args)
+            check(err and "no task" in msg, f"跨对话访问被拒绝：{tool}", msg)
+        check(run_hook(state, "Stop") is None, "Codex 任务不触发 Claude 的 Stop 提醒")
+        for _ in range(120):
+            status, err = c.call("gemini_status", thread_id="one")
+            if err or "running" not in status:
+                break
+            time.sleep(0.5)
+        check(not err and "completed" in status, "原对话可查看已完成任务", status)
+        text, err = c.call("gemini_wait", thread_id="one")
+        check(not err and " completed " in head(text) and "READY" in text.split("--- result ---")[-1],
+              "Codex 不传 ids 也能取回等待前完成的任务", text)
+        check(c.call("gemini_wait", thread_id="one") == ("no tasks to wait for", False),
+              "无参数等待不重复送达")
+        sid = session_of(text)
+        followup = dict(thread_id="two", session_id=sid, cwd=repo, effort="low", wait_s=60,
+                        prompt="Repeat the exact word from my first request. Reply with just that word.")
+        msg, err = peer.call("gemini_spawn", **followup)
+        check(err and "already open" in msg, "任务完成后仍阻止另一进程写同一个会话", msg)
+        check(c.close() == 0, "原连接退出")
+        msg, err = peer.call("gemini_spawn", **followup)
+        check(not err and " completed " in head(msg) and session_of(msg) == sid
+              and "READY" in msg.split("--- result ---")[-1], "原连接退出后可继续会话并保留历史", msg)
+    finally:
+        if c.p.poll() is None:
+            c.close()
+        peer.close()
+        claude.close()
 
 
 def main():
@@ -335,6 +393,8 @@ def main():
     check(eb, "续问不存在的会话报错")
     check(c.close() == 0, "server 正常退出")
 
+    print("[7] Codex 对话隔离 / 无 hook 取回结果")
+    check_codex(state, repo)
     shutil.rmtree(work, ignore_errors=True)
     print("ALL OK")
 

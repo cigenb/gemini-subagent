@@ -4,9 +4,10 @@ gemini-sub -- 把 Antigravity CLI（agy）里的 Gemini 当子代理用的 MCP �
 
 一个常驻的 `agy acp` 子进程（Agent Client Protocol，stdio JSON-RPC）承载所有任务：每个任务占一个
 ACP session，派发后立即返回，状态靠 session/update 事件流更新，支持中途 steer / interrupt / 续问。
-任务状态写入状态文件，由 hook.py 送回派出它的 Claude 会话。
+Claude Code 通过 hook.py 送回任务结果。Codex 通过 gemini_wait / gemini_status 取回结果。
 """
 
+import argparse
 import contextlib
 import ctypes
 import json
@@ -22,10 +23,18 @@ import uuid
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
-__version__ = "0.1.1"
+__version__ = "0.2.0"
 
-STATE_DIR = Path(os.environ.get("GEMINI_SUB_STATE_DIR") or (
-    Path(os.environ.get("LOCALAPPDATA", Path.home())) / "gemini-sub"))
+CLIENT = "claude"
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--client", choices=("claude", "codex"), default=CLIENT)
+    CLIENT = parser.parse_args().client
+
+IS_CODEX = CLIENT == "codex"
+DATA_NAME = "gemini-sub-codex" if IS_CODEX else "gemini-sub"
+STATE_DIR = Path(os.environ.get("GEMINI_SUB_CODEX_STATE_DIR" if IS_CODEX else "GEMINI_SUB_STATE_DIR") or (
+    Path(os.environ.get("LOCALAPPDATA", Path.home())) / DATA_NAME))
 LOG_FILE = STATE_DIR / "server.log"
 
 # 模型参数独立于 agy 交互式会话的设置；model 是 ACP configOptions 里的模型族，effort 是 thought_level
@@ -37,23 +46,26 @@ MODELS = ["gemini-4-neon", "gemini-4-carbon"]
 EFFORT_ORDER = ["low", "medium", "high", "xhigh", "max"]
 FILES_PREVIEW = 20  # 非全文结果最多列出的改动文件数：列表太长会挤掉 hook 送达里的结果正文
 # agy 的应用数据目录（相对 Gemini 目录，agy 不接受绝对路径）：子代理会话存这里，不进用户自己的 agy 会话列表
-APP_DATA_DIR = os.environ.get("GEMINI_SUB_APP_DATA_DIR", "gemini-sub")
+APP_DATA_DIR = os.environ.get("GEMINI_SUB_CODEX_APP_DATA_DIR" if IS_CODEX else "GEMINI_SUB_APP_DATA_DIR", DATA_NAME)
 # 换掉整个 Gemini 目录（默认 ~/.gemini）：不加载那里的插件、技能和 AGENTS.md，登录态不受影响。测试用
 GEMINI_DIR = os.environ.get("GEMINI_SUB_GEMINI_DIR", "")
 
-MAX_WAIT_S = 3000  # 也是 gemini_wait 的默认超时：等待转入后台后不占前台，一次等待应覆盖整个任务
+MAX_WAIT_S = 60 if IS_CODEX else 3000  # Codex 的 tool_timeout_sec 还要留出 agy 冷启动和开会话的时间
 HEARTBEAT_S = 10
 RPC_TIMEOUT_S = 120
 RESULT_PREVIEW_CHARS = 6000
 
-# 随 initialize 返回，Claude Code 会加载到系统提示
-INSTRUCTIONS = """gemini-sub: run tasks on a Gemini subagent (Antigravity CLI; default Gemini 4 Neon, thinking level high) in the background.
+_COMMON_INSTRUCTIONS = """gemini-sub: run tasks on a Gemini subagent (Antigravity CLI; default Gemini 4 Neon, thinking level high) in the background.
 When to delegate: only in these cases; otherwise do the work yourself.
 - The user asks for Gemini.
 - The work splits into independent parts that can run in parallel with your own work or with each other.
 - You want a second opinion on changes: use gemini_review.
 Writing the prompt: the subagent cannot see this conversation, so include the background, relevant file paths and constraints. State the goal, scope (which files or directories it may change), done criteria (which checks to run) and return format (conclusions with file:line, no large code dumps). Pass the project's absolute path as cwd. For follow-ups (session_id), send only the new instructions.
-Results: finished results are delivered to this session automatically. Before changing anything, show the user the gemini_review findings you plan to adopt. A task reporting "done" is not sign-off; verify critical changes yourself.
+"""
+if IS_CODEX:
+    INSTRUCTIONS = _COMMON_INSTRUCTIONS + """Results: use gemini_wait with the returned task ids before finishing. If a task is still running, wait again with the same id. There is no automatic delivery or wake-up. Use gemini_status to check progress. Verify critical changes yourself."""
+else:
+    INSTRUCTIONS = _COMMON_INSTRUCTIONS + """Results: finished results are delivered to this session automatically. Before changing anything, show the user the gemini_review findings you plan to adopt. A task reporting "done" is not sign-off; verify critical changes yourself.
 Waiting: when you have nothing else to do, call gemini_wait once. After about two minutes Claude Code moves the call to the background; end your turn then, and the result wakes this session when the task finishes. Do not start a second wait for tasks that already have one."""
 
 # 通过 session/new 的 _meta.antigravity.systemPrompt.append 追加到 Gemini 的系统提示；与 codex-sub 的同名常量一致。
@@ -134,10 +146,10 @@ def ancestors(pid: int, table: Dict[int, Tuple[int, str]], limit: int = 8) -> Li
     return chain
 
 
-def server_alive(table: Dict[int, Tuple[int, str]], server_pid: Any, claude_pid: Any) -> bool:
-    """状态文件所属的 MCP 服务还活着：pid 存在、是 python、父进程就是文件名里的 Claude 进程（防 pid 复用）。"""
+def server_alive(table: Dict[int, Tuple[int, str]], server_pid: Any, host_pid: Any) -> bool:
+    """核对进程名和父 pid，防止把复用 pid 的其他进程当成 MCP 服务。"""
     entry = table.get(server_pid)
-    return bool(entry) and entry[1].lower().startswith("python") and entry[0] == claude_pid
+    return bool(entry) and entry[1].lower().startswith("python") and entry[0] == host_pid
 
 
 def terminate_tree(pid: int) -> None:
@@ -196,13 +208,13 @@ def _attach_cleanup_job(proc: subprocess.Popen) -> Optional[int]:
     return None
 
 
-def _close_job(job: Optional[int]) -> None:
-    if job and os.name == "nt":
+def _close_handle(handle: Optional[int]) -> None:
+    if handle and os.name == "nt":
         try:
             import ctypes.wintypes as wt
             k32 = ctypes.windll.kernel32
             k32.CloseHandle.argtypes = [wt.HANDLE]
-            k32.CloseHandle(job)
+            k32.CloseHandle(handle)
         except Exception:
             pass
 
@@ -232,8 +244,10 @@ def _norm_path(p: str) -> str:
 # 任务
 # ---------------------------------------------------------------------------
 class Task:
-    def __init__(self, task_id: str, prompt: str, cwd: str, detach: bool, review: bool = False):
+    def __init__(self, task_id: str, prompt: str, cwd: str, detach: bool, review: bool = False,
+                 thread_id: Optional[str] = None):
         self.id = task_id
+        self.thread_id = thread_id
         self.prompt = prompt
         self.cwd = cwd
         self.detach = detach
@@ -251,7 +265,7 @@ class Task:
         self.tool_calls: Dict[str, Dict[str, Any]] = {}
         self.warnings: List[str] = []
         self.error: Optional[str] = None
-        self.reported = False      # 终态结果已通过工具返回给 Claude，hook 不再重复送达
+        self.reported = False      # 终态结果已通过工具返回，hook 不再重复送达
         self.waiters = 0           # 正在等它的工具调用数；>0 时 Stop hook 跳过提醒
         self.done = threading.Event()
         # steer 会再发一个 session/prompt，agy 让上一个 prompt 立即以 end_turn 返回，
@@ -326,8 +340,10 @@ def session_files(path: Path) -> List[Path]:
 class State:
     def __init__(self) -> None:
         self.tasks: Dict[str, Task] = {}
-        self.claude_pid = os.getppid()
-        self.path = STATE_DIR / f"session-{self.claude_pid}.json"
+        self.host_pid = os.getppid()
+        # 同一 Codex app-server 能启动多个 MCP 进程，各自清理自己的文件。
+        suffix = f"-{os.getpid()}" if IS_CODEX else ""
+        self.path = STATE_DIR / f"session-{self.host_pid}{suffix}.json"
         self.stderr_path = session_files(self.path)[3]
         self.agy_pid: Optional[int] = None
         self.closing = False
@@ -346,7 +362,7 @@ class State:
                 "tasks": {t.id: {"id": t.id, "status": t.status, "detach": t.detach,
                                  "reported": t.reported, "waited": t.waiters > 0,
                                  "text": format_task(t)}
-                          for t in self.tasks.values()},
+                          for t in self.tasks.values()} if not IS_CODEX else {},
             }
             body = json.dumps(data, ensure_ascii=False)
             tmp = self.path.with_suffix(".tmp")
@@ -380,11 +396,11 @@ def cleanup_stale_sessions() -> None:
             # 快照之后才写的文件，其服务可能刚启动、不在快照里
             if path.stat().st_mtime >= snapshot_at - 1:
                 continue
-            claude_pid = int(path.stem.split("-", 1)[1])
+            host_pid = int(path.stem.split("-", 2 if IS_CODEX else 1)[1])
             data = json.loads(path.read_text(encoding="utf-8"))
         except (OSError, ValueError, IndexError):
             continue
-        if server_alive(table, data.get("server_pid"), claude_pid):
+        if server_alive(table, data.get("server_pid"), host_pid):
             continue
         # Windows 不会给残留子进程换父进程：父 pid 仍是已退出的 MCP 服务，借此排除 pid 被复用成别的进程
         agy_pid = data.get("agy_pid")
@@ -417,6 +433,7 @@ class Agy:
         self.gen = 0  # agy 进程代次：重启后旧进程的应答不能登记进新进程的会话表
         # session id -> 该会话当前（或最近一次）的任务；会话在 agy 进程存活期间保持打开，续问直接复用
         self.sessions: Dict[str, Task] = {}
+        self._session_handles: Dict[str, int] = {}
         self.options: Dict[str, List[Dict[str, Any]]] = {}  # session id -> agy 回报的最新 configOptions
         # 启动 agy + 开会话 + 发 prompt 串行化：防止并发续接同一会话，也防止重启 agy 时有派发进行到一半
         self.launch_lock = threading.Lock()
@@ -432,7 +449,7 @@ class Agy:
             if GEMINI_DIR:
                 cmd += ["--gemini-dir", os.path.abspath(GEMINI_DIR)]
             log(f"启动 agy: {cmd}")
-            _close_job(self._job)
+            _close_handle(self._job)
             self._job = None
             if self._stderr:
                 self._stderr.close()
@@ -463,7 +480,7 @@ class Agy:
                 # 先终止进程树再关 Job：覆盖 Popen 返回到绑定 Job 之间已拉起的子进程
                 terminate_tree(proc.pid)
                 job, self._job = self._job, None
-                _close_job(job)
+                _close_handle(job)
                 with contextlib.suppress(subprocess.TimeoutExpired):
                     proc.wait(timeout=2)
                 with self._lock:
@@ -482,7 +499,7 @@ class Agy:
         if proc:
             # 先 taskkill /T 再关 Job：即使 agy 在绑定 Job 前已派生子进程也能整棵清掉
             terminate_tree(proc.pid)
-        _close_job(job)
+        _close_handle(job)
         if proc:
             with contextlib.suppress(subprocess.TimeoutExpired):
                 proc.wait(timeout=2)
@@ -506,6 +523,9 @@ class Agy:
             tasks = list(self.sessions.values())
             self.sessions.clear()
             self.options.clear()
+            for handle in self._session_handles.values():
+                _close_handle(handle)
+            self._session_handles.clear()
         for cb in pending:
             cb({"error": {"message": reason}})
         for task in tasks:
@@ -524,6 +544,30 @@ class Agy:
             self.stop()
             self._reset(reason)
             return True
+
+    def claim_session(self, sid: str) -> None:
+        """两个 agy 进程各自缓存历史，交替写同一会话也会丢记录。独占到会话关闭或 agy 退出。"""
+        import ctypes.wintypes as wt
+
+        # 只用命名对象的存活期作标记，不把所有权绑定到短命的 tools/call 工作线程。
+        create = ctypes.WinDLL("kernel32", use_last_error=True).CreateMutexW
+        create.argtypes = [ctypes.c_void_p, wt.BOOL, wt.LPCWSTR]
+        create.restype = wt.HANDLE
+        with self._lock:
+            ctypes.set_last_error(0)
+            handle = create(None, False, f"Local\\gemini-sub-{sid.lower()}")
+            error = ctypes.get_last_error()
+            if not handle:
+                raise ctypes.WinError(error)
+            if error == 183:  # ERROR_ALREADY_EXISTS
+                _close_handle(handle)
+                raise ValueError(f"session {sid} is already open in another MCP process; "
+                                 "continue there or close that connection before resuming here")
+            self._session_handles[sid] = handle
+
+    def release_session(self, sid: str) -> None:
+        with self._lock:
+            _close_handle(self._session_handles.pop(sid, None))
 
     def register(self, gen: int, session_id: str, task: Task, options: Optional[List[Dict[str, Any]]]) -> None:
         """把会话登记到 gen 代 agy 进程名下；进程已重启则拒绝。"""
@@ -757,10 +801,20 @@ STATE = State()
 class Call:
     """一次 tools/call：进度通知，以及客户端的取消（用户按 Esc、调用超时都会发 notifications/cancelled）。"""
 
-    def __init__(self, token: Any = None) -> None:
-        self.token = token
+    def __init__(self, meta: Dict[str, Any]) -> None:
+        self.token = meta.get("progressToken")
+        self.thread_id = meta.get("threadId") if IS_CODEX else None
         self.cancelled = threading.Event()
         self.reports: List[Task] = []  # 应答里带了终态结果的任务
+
+    def tasks(self) -> List[Task]:
+        return [t for t in list(STATE.tasks.values()) if t.thread_id == self.thread_id]
+
+    def get_task(self, task_id: str) -> Task:
+        task = STATE.tasks.get(task_id)
+        if task is None or task.thread_id != self.thread_id:
+            raise ValueError(f"no task {task_id}")
+        return task
 
     def progress(self, text: str) -> None:
         if self.token is not None:
@@ -825,6 +879,8 @@ def _open_session(task: Task, a: Dict[str, Any], default_effort: str, gen: int) 
     sid = (a.get("session_id") or "").strip()
     prev = AGY.sessions.get(sid) if sid else None
     if prev is not None:
+        if prev.thread_id != task.thread_id:
+            raise ValueError("session belongs to another Codex thread")
         if not prev.done.is_set():
             raise ValueError(f"task {prev.id} is still running on session {sid}; wait for it to finish or gemini_interrupt it first")
         # 会话还开在本进程的 agy 里，直接续；cwd 固定为原会话目录，没传的模型参数沿用上一个任务
@@ -837,6 +893,8 @@ def _open_session(task: Task, a: Dict[str, Any], default_effort: str, gen: int) 
             raise ValueError(f"cwd does not exist: {task.cwd}")
         if sid:
             # 别的 Claude 会话或 agy 重启前派出的会话：session/resume 不重放历史，模型参数回到 agy 默认值
+            AGY.claim_session(sid)
+            task.session_id = sid
             try:
                 res = AGY.request("session/resume", {"sessionId": sid, "cwd": task.cwd, "mcpServers": [],
                                                      "_meta": meta})
@@ -845,7 +903,8 @@ def _open_session(task: Task, a: Dict[str, Any], default_effort: str, gen: int) 
         else:
             res = AGY.request("session/new", {"cwd": task.cwd, "mcpServers": [], "_meta": meta})
             sid = str(res["sessionId"])
-        task.session_id = sid
+            AGY.claim_session(sid)
+            task.session_id = sid
         task.model = a.get("model") or DEFAULT_MODEL
         task.effort = a.get("effort") or default_effort
         AGY.register(gen, sid, task, res.get("configOptions") or [])
@@ -856,7 +915,7 @@ def _launch(a: Dict[str, Any], label: str, prompt: str, call: "Call", review: bo
     """spawn / review 的公共流程：建任务 -> 开会话 -> 发 prompt -> 登记；任一步失败都不留半成品。"""
     _check_model(a)
     cwd = os.path.abspath(a.get("cwd") or os.getcwd())
-    task = Task(uuid.uuid4().hex[:8], label, cwd, bool(a.get("detach")), review=review)
+    task = Task(uuid.uuid4().hex[:8], label, cwd, bool(a.get("detach")), review=review, thread_id=call.thread_id)
     # 启动 agy 也在 launch_lock 内：recycle_if_idle 停 agy 时，不会有派发停在"已确认 agy 在跑、还没开会话"之间
     with AGY.launch_lock:
         if call.cancelled.is_set():
@@ -880,6 +939,8 @@ def _launch(a: Dict[str, Any], label: str, prompt: str, call: "Call", review: bo
                     AGY.options.pop(task.session_id, None)
                     with contextlib.suppress(Exception):
                         AGY.request("session/close", {"sessionId": task.session_id}, timeout=15)
+            if task.session_id and prev is None:
+                AGY.release_session(task.session_id)
             # agy 启动时远端模型列表没拉全的话，同一进程会一直缺模型；空闲时重启，不自动换模型
             if isinstance(exc, ModelUnavailable) and AGY.recycle_if_idle(f"model unavailable: {exc}"):
                 raise ModelUnavailable(f"{exc}. agy was restarted; the next dispatch fetches the model list again") from exc
@@ -904,6 +965,8 @@ def _report(task: Task, call: "Call", full: bool = False) -> str:
 
 def _hook_delivered() -> set:
     """hook 已经完整送进会话的任务 id（.ack.json，截断送达的除外）。读不到就当没有：宁可重复，不能漏送。"""
+    if IS_CODEX:
+        return set()
     try:
         data = json.loads(session_files(STATE.path)[1].read_text(encoding="utf-8"))
         return set(data.get("delivered") or ()) - set(data.get("truncated") or ())
@@ -983,18 +1046,15 @@ def _wait(tasks: List[Task], timeout: float, call: "Call", mode: str = "all") ->
                 f"{t.id} {t.last_activity or t.status}"[:80] for t in pending))
 
 
-def _get(task_id: str) -> Task:
-    task = STATE.tasks.get(task_id)
-    if task is None:
-        raise ValueError(f"no task {task_id}")
-    return task
-
-
 def tool_wait(a: Dict[str, Any], call: "Call") -> str:
-    ids = a.get("ids") or [t.id for t in list(STATE.tasks.values()) if not t.done.is_set()]
-    if not ids:
+    ids = a.get("ids")
+    if ids:
+        tasks = [call.get_task(i) for i in ids]
+    else:
+        # Codex 没有 hook，派发和等待之间完成的任务也要取回。
+        tasks = [t for t in call.tasks() if not t.done.is_set() or (IS_CODEX and not t.reported)]
+    if not tasks:
         return "no tasks to wait for"
-    tasks = [_get(i) for i in ids]
     raw_timeout = a.get("timeout")
     timeout = min(float(MAX_WAIT_S if raw_timeout in (None, 0) else raw_timeout), MAX_WAIT_S)
     with _waiting(tasks):
@@ -1010,17 +1070,17 @@ def tool_wait(a: Dict[str, Any], call: "Call") -> str:
 def tool_status(a: Dict[str, Any], call: "Call") -> str:
     ids = a.get("ids")
     if not ids:
-        tasks = list(STATE.tasks.values())
+        tasks = call.tasks()
         if not tasks:
             return "no tasks"
         return "\n".join(
             f"[{t.id}] {t.status:<11} {t.elapsed:5.0f}s  {t.prompt[:70]!r}" + ("  (detached)" if t.detach else "")
             for t in tasks)
-    return "\n\n".join(_report(_get(i), call, bool(a.get("full"))) for i in ids)
+    return "\n\n".join(_report(call.get_task(i), call, bool(a.get("full"))) for i in ids)
 
 
 def tool_steer(a: Dict[str, Any], call: "Call") -> str:
-    task = _get(a["id"])
+    task = call.get_task(a["id"])
     prompt = (a.get("prompt") or "").strip()
     if not prompt:
         raise ValueError("prompt must not be empty")
@@ -1030,7 +1090,7 @@ def tool_steer(a: Dict[str, Any], call: "Call") -> str:
 
 
 def tool_interrupt(a: Dict[str, Any], call: "Call") -> str:
-    task = _get(a["id"])
+    task = call.get_task(a["id"])
     # session/cancel 只带会话 id：在 launch_lock 内确认会话仍归这个任务，免得取消掉同会话上刚续问的新任务
     with AGY.launch_lock:
         with task.lock:
@@ -1149,6 +1209,28 @@ TOOLS = [
      "annotations": {"readOnlyHint": False, "destructiveHint": False, "idempotentHint": True, "openWorldHint": False}},
 ]
 
+if IS_CODEX:
+    by_name = {tool["name"]: tool for tool in TOOLS}
+    by_name["gemini_spawn"]["description"] = (
+        "Run a Gemini task in the background. Returns a task id. Use gemini_wait with that id to collect the "
+        "result, gemini_status for progress, gemini_steer to redirect or gemini_interrupt to stop. "
+        "Tasks can run in parallel. Gemini can edit files and run commands with automatic approvals and no sandbox.")
+    for name in ("gemini_spawn", "gemini_review"):
+        props = by_name[name]["inputSchema"]["properties"]
+        del props["detach"]
+        props["cwd"]["description"] = "Absolute path to the working directory. Pass the project's path."
+        props["wait_s"]["description"] = (
+            f"Wait up to {MAX_WAIT_S} seconds for a result. Default 0 returns immediately. "
+            "If still running, use gemini_wait with the task id.")
+    by_name["gemini_spawn"]["inputSchema"]["properties"]["session_id"]["description"] = (
+        "Continue a completed or interrupted Gemini session. Send only new instructions. "
+        "An open session keeps its directory. For a saved session, pass the original cwd.")
+    by_name["gemini_wait"]["description"] = (
+        "Wait for Gemini tasks in this Codex thread and return results. No automatic delivery. "
+        "A timeout leaves tasks running. Wait again with the same ids until finished.")
+    by_name["gemini_wait"]["inputSchema"]["properties"]["ids"]["description"] = (
+        "Task ids from gemini_spawn or gemini_review. Omit for running tasks and uncollected results.")
+
 HANDLERS = {
     "gemini_spawn": tool_spawn, "gemini_review": tool_review, "gemini_wait": tool_wait,
     "gemini_status": tool_status, "gemini_steer": tool_steer, "gemini_interrupt": tool_interrupt,
@@ -1183,7 +1265,7 @@ def handle(req: Dict[str, Any]) -> None:
     elif method == "tools/call":
         name = str(params.get("name"))
         fn = HANDLERS.get(name)
-        call = _CALLS.get(rid) or Call((params.get("_meta") or {}).get("progressToken"))
+        call = _CALLS.get(rid) or Call(params.get("_meta") or {})
         try:
             if fn is None:
                 send({"jsonrpc": "2.0", "id": rid, "error": {"code": -32601, "message": f"unknown tool {name}"}})
@@ -1223,7 +1305,7 @@ def main() -> None:
             stream.reconfigure(encoding="utf-8", errors="replace")  # Windows 默认 GBK
     STATE_DIR.mkdir(parents=True, exist_ok=True)
     cleanup_stale_sessions()
-    log(f"gemini-sub {__version__} 启动，claude pid {STATE.claude_pid}")
+    log(f"gemini-sub {__version__} 启动，{CLIENT} pid {STATE.host_pid}")
     STATE.flush()
     try:
         for line in sys.stdin:
@@ -1236,7 +1318,7 @@ def main() -> None:
                 continue
             if req.get("method") == "tools/call":
                 # 先登记再交给工作线程：紧跟着到达的 notifications/cancelled 才找得到它
-                _CALLS[req.get("id")] = Call(((req.get("params") or {}).get("_meta") or {}).get("progressToken"))
+                _CALLS[req.get("id")] = Call((req.get("params") or {}).get("_meta") or {})
                 threading.Thread(target=handle, args=(req,), daemon=True).start()
             else:
                 handle(req)
