@@ -1,6 +1,6 @@
 {
   "name": "gemini-sub",
-  "version": "0.2.0",
+  "version": "0.2.1",
   "description": "Use Gemini from the Antigravity CLI as a subagent in Claude Code: asynchronous dispatch, automatic result delivery, steer and interrupt, built-in code review",
   "mcpServers": {
     "gemini-sub": {

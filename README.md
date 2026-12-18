@@ -16,7 +16,8 @@ Codex ──MCP──> server.py --client codex ──ACP──> agy acp
 
 ## Requirements
 
-- Windows, Python 3 (`python` on PATH)
+- Windows, Python 3.7 or later (`python` on PATH)
+- Git on PATH for repository reviews and the smoke test
 - Antigravity CLI 1.5.28 or later, installed and signed in (`agy acp` is required; earlier versions resume previously interrupted sessions in the background when `agy acp` starts): `irm https://antigravity.google/cli/install.ps1 | iex`, then run `agy` once to sign in with a Google account
 - Claude Code 2.1.212 or later, or Codex with MCP support
 
@@ -45,7 +46,7 @@ Run `codex mcp get gemini-sub` to check the registration. The tool timeout leave
 claude mcp add gemini-sub -s user -- python "<install-dir>\server.py"
 ```
 
-2. Merge the hooks into `~/.claude/settings.json` (escape backslashes as `\\` in JSON). `UserPromptSubmit` / `PostToolUse` deliver the results of finished tasks; `Stop` reminds once when a task has not been waited for:
+2. Merge the hooks into `~/.claude/settings.json` (escape backslashes as `\\` in JSON). All three events deliver pending results. When there are none, `Stop` reminds Claude once per running task unless it is detached or already has an active wait.
 
 ```json
 {
@@ -67,23 +68,42 @@ To try it without touching global config: `claude --plugin-dir "<install-dir>"`.
 
 | Tool | Purpose |
 |---|---|
-| `gemini_spawn` | Dispatch a task and return an 8-character task id immediately. `wait_s` waits a while first, `session_id` continues an earlier task's session |
-| `gemini_review` | Code review: `uncommitted` / `base_branch` / `commit` / `custom`. Reports defects only and does not modify files |
+| `gemini_spawn` | Return an 8-character task id after dispatch. Use `wait_s` to wait for a result or `session_id` to continue an earlier session |
+| `gemini_review` | Ask Gemini to report defects without editing files. [Read-only behavior is not enforced by a sandbox](#permissions) |
 | `gemini_wait` | Wait for tasks to finish and return their results; a timeout or a cancelled wait does not stop the task |
 | `gemini_status` | List tasks, or show progress and results for `ids` |
 | `gemini_steer` | Send a follow-up instruction to a running task |
 | `gemini_interrupt` | Interrupt a task, keeping its output and file changes so far |
 
-- Models: `gemini-4-neon` (Gemini 4 Neon, default) and `gemini-4-carbon` (Gemini 4 Carbon, thinking level up to `high`). The thinking level defaults to `high`, and to `xhigh` for `gemini_review`. When the chosen model lacks the default level, its highest level is used; an explicitly requested level the model lacks is an error that lists the valid values.
-- Each MCP server starts its own `agy acp` process on the first task.
-- Codex collects results explicitly. Call `gemini_wait` with the task ids until the tasks finish. Each wait, including `wait_s`, is capped at 60 seconds. Without ids, Codex waits for running tasks and returns uncollected results in the calling thread. No hook wakes an idle chat.
-- Claude Code moves a `gemini_wait` call to the background after two minutes; Claude can end its turn, and the result wakes the session when the task finishes.
+Each MCP server starts its own `agy acp` process on first dispatch. Starting the process and opening the session take place before `wait_s` begins, even when `wait_s=0`.
+
+### Review scope
+
+| `scope` | `value` | What Gemini reviews |
+|---|---|---|
+| `uncommitted` (default) | Omit | Staged, unstaged and untracked files |
+| `base_branch` | Required branch name | Changes from the merge base with that branch to HEAD |
+| `commit` | Required commit id | The specified commit |
+| `custom` | Required instructions | The files or questions in the instructions |
+
+Only `custom` works outside a Git repository. Pass the absolute working directory as `cwd`.
+
+### Models and thinking levels
+
+Set `model` to `gemini-4-neon` (default) or `gemini-4-carbon` (up to `high`). Pass `effort` separately. It defaults to `high` for tasks and `xhigh` for reviews.
+If a default or inherited level is unavailable, the server selects the highest supported level below it, if any. Carbon reviews therefore default to `high`. An unsupported explicit level returns an error with the available choices.
+
+### Waiting and results
+
+- **Codex** — Call `gemini_wait` with the task ids until the tasks finish. Each wait, including `wait_s`, is capped at 60 seconds. Without ids, Codex waits for running tasks and returns uncollected results in the calling thread. No hook wakes an idle chat.
+- **Claude Code** — In the main interactive session, Claude Code moves a pending `gemini_wait` to the background after about two minutes. Claude can end its turn and the result wakes the session. Subagent calls and `claude -p` with default settings wait in the foreground.
+- **Long results** — By default, completed task details show the last 6,000 characters and the first 20 changed files. Use `gemini_status(ids=["<task-id>"], full=true)` to retrieve the full output and file list. Omitting `ids` only lists tasks.
 
 ## Permissions
 
-Gemini runs with the sandbox off and tool approvals granted automatically: it edits files and runs commands directly.
+Tasks dispatched with `gemini_spawn` run without a sandbox. The server approves tool requests automatically, so Gemini can edit files and run commands directly.
 
-`gemini_review` is kept read-only by its prompt: approval requests from Gemini's edit tool are rejected automatically, and edits made through the edit tool are flagged in the result. Files changed through shell commands are not detected.
+The `gemini_review` prompt instructs Gemini to leave files unchanged. The server rejects edit approval requests and flags completed edits reported with file paths. Some edits need no approval. Shell commands can still write files, and the server cannot detect those changes.
 
 ## Configuration
 
@@ -108,12 +128,19 @@ Gemini runs with the sandbox off and tool approvals granted automatically: it ed
 
 ## Test
 
+Run from the repository root. The offline hook test writes acknowledgments in a temporary directory and cleans it up on exit. It does not call agy.
+
 ```powershell
 python tests/test_hook.py
+```
+
+The smoke test calls agy, takes several minutes and uses quota. It initializes a Git repository and creates commits in a temporary workspace alongside the server state. After a successful run, the test performs a best-effort cleanup of the workspace. On Windows, read-only Git objects may remain.
+
+```powershell
 python tests/smoke.py
 ```
 
-`test_hook.py` does not call agy. `smoke.py` calls agy for real, takes several minutes and uses quota; agy runs with `tests/.agy-smoke/` as its Gemini directory, writes the test sessions there, and does not load the plugins, skills or AGENTS.md from `~/.gemini`.
+The smoke test keeps agy data, including test sessions, in `tests/.agy-smoke/`. It does not load plugins, skills or `AGENTS.md` from `~/.gemini`. If `TMPDIR` points inside this repository, set `GIT_CEILING_DIRECTORIES` to the same absolute path so the non-repository test cannot discover the parent repository.
 
 ## Uninstall
 
